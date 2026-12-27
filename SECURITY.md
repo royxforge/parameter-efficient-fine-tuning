@@ -31,6 +31,10 @@ Please include the following information in your report:
 
 This information will help us triage your report more quickly.
 
+## Implementation security notes
+
+- Request validators constrain user-controlled paths and configuration; model loading does not opt in to arbitrary remote code. Keep model/dataset sources trusted and do not expose training or artifact storage directories publicly.
+
 ## Preferred Languages
 
 We prefer all communications to be in English.

@@ -211,8 +211,9 @@ const job = await apiClient.startTraining(config);
 ```typescript
 import { wsManager } from '@/lib/websocket';
 
-// Connect to training job
+// Connect to training job (pass the access_token returned by startTraining)
 wsManager.connect(jobId, {
+  token: job.access_token,
   onProgress: (progress) => {
     console.log('Progress:', progress);
   },

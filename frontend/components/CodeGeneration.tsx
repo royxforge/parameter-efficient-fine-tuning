@@ -17,6 +17,7 @@ import {
   Check,
 } from 'lucide-react';
 import { usePipelineStore } from '@/store/pipelineStore';
+import { apiClient, getErrorMessage } from '@/lib/api';
 
 export default function CodeGeneration() {
   const {
@@ -45,22 +46,22 @@ export default function CodeGeneration() {
       setIsLoadingEval(true);
 
       try {
-        const evalResponse = await fetch(`http://localhost:8000/api/experiment/${trainingJobId}/eval`);
-        if (evalResponse.ok) {
-          const evalData = await evalResponse.json();
+        try {
+          const evalData = await apiClient.getExperimentEval(trainingJobId);
           setEvalMetrics(evalData.metrics);
           if (evalData.model_card) {
             setModelCard(evalData.model_card);
           }
+        } catch {
+          // Evaluation may not have been run for this job yet.
         }
 
-        const metadataResponse = await fetch(`http://localhost:8000/api/experiment/${trainingJobId}/metadata`);
-        if (metadataResponse.ok) {
-          const metadata = await metadataResponse.json();
+        try {
+          const metadata = await apiClient.getExperimentMetadata(trainingJobId);
           setExperimentMetadata(metadata);
+        } catch {
+          // Metadata may not be available for legacy jobs.
         }
-      } catch {
-        // Keep UI functional
       } finally {
         setIsLoadingEval(false);
       }
@@ -80,15 +81,15 @@ export default function CodeGeneration() {
     const modelId = modelInfo?.model_id || 'your-base-model';
 
     if (type === 'inference') {
-      return `"""\nInference script for QLoRA fine-tuned model\n"""\nimport torch\nfrom transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\nfrom peft import PeftModel\n\nMODEL_ID = "${modelId}"\nADAPTER_PATH = "./checkpoint-final"\n\nbnb_config = BitsAndBytesConfig(\n    load_in_4bit=True,\n    bnb_4bit_quant_type="nf4",\n    bnb_4bit_use_double_quant=True,\n    bnb_4bit_compute_dtype=torch.float16,\n)\n\nbase_model = AutoModelForCausalLM.from_pretrained(\n    MODEL_ID,\n    quantization_config=bnb_config,\n    device_map="auto",\n    trust_remote_code=True,\n)\n\nmodel = PeftModel.from_pretrained(base_model, ADAPTER_PATH)\nmodel.eval()\n\ntokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)\nif tokenizer.pad_token is None:\n    tokenizer.pad_token = tokenizer.eos_token\n\ndef generate(prompt: str, max_new_tokens: int = 160) -> str:\n    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)\n    with torch.no_grad():\n        output = model.generate(\n            **inputs,\n            max_new_tokens=max_new_tokens,\n            do_sample=True,\n            temperature=0.7,\n            top_p=0.9,\n            repetition_penalty=1.1,\n            pad_token_id=tokenizer.pad_token_id,\n        )\n    return tokenizer.decode(output[0], skip_special_tokens=True)\n\nif __name__ == "__main__":\n    prompt = "Write a concise summary about model fine-tuning."\n    print(generate(prompt))`;
+      return `"""\nInference script for QLoRA fine-tuned model\n"""\nimport os\nimport torch\nfrom transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\nfrom peft import PeftModel, PeftConfig\n\nADAPTER_PATH = os.environ.get("ADAPTER_PATH", "./checkpoint-final")\n\n# The saved directory holds LoRA adapters; resolve the base model from it.\npeft_config = PeftConfig.from_pretrained(ADAPTER_PATH)\nMODEL_ID = peft_config.base_model_name_or_path\n\nbnb_config = BitsAndBytesConfig(\n    load_in_4bit=True,\n    bnb_4bit_quant_type="nf4",\n    bnb_4bit_use_double_quant=True,\n    bnb_4bit_compute_dtype=torch.float16,\n)\n\nbase_model = AutoModelForCausalLM.from_pretrained(\n    MODEL_ID,\n    quantization_config=bnb_config,\n    device_map="auto",\n)\n\nmodel = PeftModel.from_pretrained(base_model, ADAPTER_PATH)\nmodel.eval()\n\ntokenizer = AutoTokenizer.from_pretrained(ADAPTER_PATH)\nif tokenizer.pad_token is None:\n    tokenizer.pad_token = tokenizer.eos_token\n\ndef generate(prompt: str, max_new_tokens: int = 160) -> str:\n    device = getattr(model, "device", None) or next(model.parameters()).device\n    inputs = tokenizer(prompt, return_tensors="pt").to(device)\n    with torch.no_grad():\n        output = model.generate(\n            **inputs,\n            max_new_tokens=max_new_tokens,\n            do_sample=True,\n            temperature=0.7,\n            top_p=0.9,\n            repetition_penalty=1.1,\n            pad_token_id=tokenizer.pad_token_id,\n        )\n    return tokenizer.decode(output[0], skip_special_tokens=True)\n\nif __name__ == "__main__":\n    prompt = "Write a concise summary about model fine-tuning."\n    print(generate(prompt))`;
     }
 
     if (type === 'gradio') {
-      return `"""\nGradio demo for fine-tuned model\n"""\nimport gradio as gr\nimport torch\nfrom transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\nfrom peft import PeftModel\n\nMODEL_ID = "${modelId}"\nADAPTER_PATH = "./checkpoint-final"\n\n# ... (setup same as inference)\n\ndef run_generation(prompt, max_tokens, temperature):\n    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)\n    with torch.no_grad():\n        output = model.generate(\n            **inputs,\n            max_new_tokens=int(max_tokens),\n            temperature=float(temperature),\n            top_p=0.9,\n            do_sample=True,\n            repetition_penalty=1.1,\n            pad_token_id=tokenizer.pad_token_id,\n        )\n    return tokenizer.decode(output[0], skip_special_tokens=True)\n\nwith gr.Blocks() as app:\n    gr.Markdown("# Fine-tuned model demo")\n    prompt = gr.Textbox(label="Prompt", lines=4)\n    max_tokens = gr.Slider(minimum=32, maximum=512, value=160, step=16, label="Max new tokens")\n    temperature = gr.Slider(minimum=0.1, maximum=1.5, value=0.7, step=0.1, label="Temperature")\n    output = gr.Textbox(label="Output", lines=10)\n    run_btn = gr.Button("Generate")\n    run_btn.click(run_generation, [prompt, max_tokens, temperature], output)\n\nif __name__ == "__main__":\n    app.launch(server_port=7860)`;
+      return `"""\nGradio demo for fine-tuned model\n"""\nimport gradio as gr\nimport torch\nfrom transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\nfrom peft import PeftModel, PeftConfig\n\nADAPTER_PATH = "./checkpoint-final"\npeft_config = PeftConfig.from_pretrained(ADAPTER_PATH)\nMODEL_ID = peft_config.base_model_name_or_path\n\nbase_model = AutoModelForCausalLM.from_pretrained(MODEL_ID, device_map="auto")\nmodel = PeftModel.from_pretrained(base_model, ADAPTER_PATH)\nmodel.eval()\ntokenizer = AutoTokenizer.from_pretrained(ADAPTER_PATH)\nif tokenizer.pad_token is None:\n    tokenizer.pad_token = tokenizer.eos_token\n\ndef run_generation(prompt, max_tokens, temperature):\n    device = getattr(model, "device", None) or next(model.parameters()).device\n    inputs = tokenizer(prompt, return_tensors="pt").to(device)\n    with torch.no_grad():\n        output = model.generate(\n            **inputs,\n            max_new_tokens=int(max_tokens),\n            temperature=float(temperature),\n            top_p=0.9,\n            do_sample=True,\n            repetition_penalty=1.1,\n            pad_token_id=tokenizer.pad_token_id,\n        )\n    return tokenizer.decode(output[0], skip_special_tokens=True)\n\nwith gr.Blocks() as app:\n    gr.Markdown("# Fine-tuned model demo")\n    prompt = gr.Textbox(label="Prompt", lines=4)\n    max_tokens = gr.Slider(minimum=32, maximum=512, value=160, step=16, label="Max new tokens")\n    temperature = gr.Slider(minimum=0.1, maximum=1.5, value=0.7, step=0.1, label="Temperature")\n    output = gr.Textbox(label="Output", lines=10)\n    run_btn = gr.Button("Generate")\n    run_btn.click(run_generation, [prompt, max_tokens, temperature], output)\n\nif __name__ == "__main__":\n    app.launch(server_port=7860)`;
     }
 
     if (type === 'api') {
-      return `"""\nFastAPI endpoint for fine-tuned model inference\n"""\nfrom fastapi import FastAPI, HTTPException\nfrom pydantic import BaseModel, Field\nimport torch\nfrom transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig\nfrom peft import PeftModel\n\nMODEL_ID = "${modelId}"\nADAPTER_PATH = "./checkpoint-final"\n\napp = FastAPI(title="Fine-tuned Model API", version="1.0.0")\n\nclass GenerateRequest(BaseModel):\n    prompt: str = Field(..., min_length=1)\n    max_new_tokens: int = Field(180, ge=1, le=1024)\n    temperature: float = Field(0.7, ge=0.1, le=2.0)\n\n# ... (model setup)\n\n@app.get("/health")\ndef health():\n    return {"status": "ok", "model": MODEL_ID}\n\n@app.post("/generate")\ndef generate(payload: GenerateRequest):\n    try:\n        inputs = tokenizer(payload.prompt, return_tensors="pt").to(model.device)\n        with torch.no_grad():\n            output = model.generate(**inputs, max_new_tokens=payload.max_new_tokens, temperature=payload.temperature)\n        return {"result": tokenizer.decode(output[0], skip_special_tokens=True)}\n    except Exception as exc:\n        raise HTTPException(status_code=500, detail=str(exc))`;
+      return `"""\nFastAPI endpoint for fine-tuned model inference\n"""\nfrom contextlib import asynccontextmanager\nimport os\nfrom fastapi import FastAPI, HTTPException\nfrom pydantic import BaseModel, Field\nimport torch\nfrom transformers import AutoModelForCausalLM, AutoTokenizer\nfrom peft import PeftModel, PeftConfig\n\nADAPTER_PATH = os.environ.get("ADAPTER_PATH", "./checkpoint-final")\nmodel = None\ntokenizer = None\n\nclass GenerateRequest(BaseModel):\n    prompt: str = Field(..., min_length=1)\n    max_new_tokens: int = Field(180, ge=1, le=1024)\n    temperature: float = Field(0.7, ge=0.1, le=2.0)\n\n@asynccontextmanager\nasync def lifespan(app: FastAPI):\n    global model, tokenizer\n    peft_config = PeftConfig.from_pretrained(ADAPTER_PATH)\n    base_model = AutoModelForCausalLM.from_pretrained(\n        peft_config.base_model_name_or_path, device_map="auto"\n    )\n    model = PeftModel.from_pretrained(base_model, ADAPTER_PATH)\n    model.eval()\n    tokenizer = AutoTokenizer.from_pretrained(ADAPTER_PATH)\n    if tokenizer.pad_token is None:\n        tokenizer.pad_token = tokenizer.eos_token\n    yield\n\napp = FastAPI(title="Fine-tuned Model API", version="1.0.0", lifespan=lifespan)\n\n@app.get("/health")\ndef health():\n    return {"status": "ok"}\n\n@app.post("/generate")\ndef generate(payload: GenerateRequest):\n    try:\n        device = getattr(model, "device", None) or next(model.parameters()).device\n        inputs = tokenizer(payload.prompt, return_tensors="pt").to(device)\n        with torch.no_grad():\n            output = model.generate(\n                **inputs,\n                max_new_tokens=payload.max_new_tokens,\n                temperature=payload.temperature,\n                pad_token_id=tokenizer.pad_token_id,\n            )\n        return {"result": tokenizer.decode(output[0], skip_special_tokens=True)}\n    except Exception:\n        raise HTTPException(status_code=500, detail="Generation failed")`;
     }
 
     return `# Fine-tuned model package\n\n## Base Model\n- ${modelId}\n\n## Training Highlights\n- Method: QLoRA (4-bit)\n- Learning rate: ${trainingConfig?.learning_rate ?? '2e-4'}\n- Batch size: ${trainingConfig?.batch_size ?? 4}\n- Epochs: ${trainingConfig?.num_epochs ?? 3}\n\n## Files\n- adapter_model.bin\n- adapter_config.json\n- config.json\n- tokenizer files\n- training_metrics.json\n\n## Quick start\n1. Install: \`pip install torch transformers peft bitsandbytes accelerate\`\n2. Run the inference script.\n3. Validate output quality.`;
@@ -125,28 +126,15 @@ export default function CodeGeneration() {
     setDownloadError(null);
 
     try {
-      const response = await fetch(`http://localhost:8000/api/download-model/${trainingJobId}`);
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Download failed: ${response.status} - ${errorText}`);
-      }
-
-      const contentDisposition = response.headers.get('Content-Disposition');
-      let filename = `model-${trainingJobId}.zip`;
-      if (contentDisposition) {
-        const match = contentDisposition.match(/filename="?(.+)"?/);
-        if (match) filename = match[1];
-      }
-
-      const blob = await response.blob();
+      const blob = await apiClient.downloadModel(trainingJobId);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = filename;
+      anchor.download = `model-${trainingJobId.slice(0, 8)}.zip`;
       anchor.click();
       URL.revokeObjectURL(url);
-    } catch (downloadIssue: any) {
-      setDownloadError(downloadIssue.message || 'Failed to download model package');
+    } catch (downloadIssue: unknown) {
+      setDownloadError(getErrorMessage(downloadIssue, 'Failed to download model package'));
     } finally {
       setIsDownloadingModel(false);
     }
@@ -265,11 +253,15 @@ export default function CodeGeneration() {
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="metric-tile">
               <p className="label-text">Model name</p>
-              <p className="mt-1.5 text-sm font-semibold">{modelCard.model_name ?? 'N/A'}</p>
+              <p className="mt-1.5 text-sm font-semibold">
+                {modelCard.model_name ?? modelCard.model_id ?? trainingConfig?.model_id ?? 'N/A'}
+              </p>
             </div>
             <div className="metric-tile">
               <p className="label-text">Base model</p>
-              <p className="mt-1.5 text-sm font-semibold">{modelCard.base_model ?? 'N/A'}</p>
+              <p className="mt-1.5 text-sm font-semibold">
+                {modelCard.base_model ?? trainingConfig?.model_id ?? 'N/A'}
+              </p>
             </div>
           </div>
           {modelCard.tags && modelCard.tags.length > 0 && (

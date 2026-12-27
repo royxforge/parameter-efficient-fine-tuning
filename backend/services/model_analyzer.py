@@ -80,7 +80,7 @@ class ModelAnalyzer:
             
         except Exception as e:
             logger.error(f"Failed to analyze model {model_id}: {e}")
-            raise Exception(f"Model analysis failed: {str(e)}")
+            raise RuntimeError("Model analysis failed") from e
     
     def get_architecture_details(self, config: Any) -> Dict[str, Any]:
         """Extract detailed architecture information from config.
@@ -114,19 +114,21 @@ class ModelAnalyzer:
         Returns:
             Dictionary with VRAM estimates in GB
         """
+        # Pass the quantization explicitly: the estimator's default is QLoRA
+        # 4-bit, which silently turned the FP16/INT8 numbers into 4-bit ones.
         return {
-            "inference_fp16": round(self.compute_estimator.estimate_model_memory(num_params, "fp16"), 2),
+            "inference_fp16": round(self.compute_estimator.estimate_model_memory(num_params, "fp16", None), 2),
             "inference_int8": round(self.compute_estimator.estimate_model_memory(num_params, "fp16", "8bit"), 2),
             "inference_int4": round(self.compute_estimator.estimate_model_memory(num_params, "fp16", "4bit"), 2),
             "training_full_fp16": round(self.compute_estimator.estimate_training_memory(
-                num_params, batch_size=1, seq_length=512, use_lora=False
+                num_params, batch_size=1, seq_length=512, use_lora=False, quantization=None
             )["total_memory_gb"], 2),
             "training_lora_fp16": round(self.compute_estimator.estimate_training_memory(
-                num_params, batch_size=4, seq_length=512, use_lora=True
+                num_params, batch_size=4, seq_length=512, use_lora=True, quantization=None
             )["total_memory_gb"], 2),
             "training_qlora_4bit": round(self.compute_estimator.estimate_training_memory(
-                num_params, batch_size=4, seq_length=512, use_lora=True
-            )["total_memory_gb"] * 0.5, 2),  # QLoRA roughly halves memory
+                num_params, batch_size=4, seq_length=512, use_lora=True, quantization="4bit"
+            )["total_memory_gb"], 2),
         }
     
     def get_supported_tasks(self, hub_info: Dict[str, Any], config: Any) -> list[str]:

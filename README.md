@@ -33,6 +33,7 @@
 - [The 5-Step Pipeline](#the-5-step-pipeline)
 - [Repository Structure](#repository-structure)
 - [Related Work](#related-work)
+- [Reliability and Security](#reliability-and-security)
 - [Citation](#citation)
 
 ---
@@ -343,6 +344,11 @@ parameter-efficient-fine-tuning/
 Parameter Efficient Fine-Tuning sits at the beginning of this pipeline: fine-tune carefully with QLoRA, then quantify uncertainty in deployment via Self-Diagnosing Neural Models and monitor for distribution shift via Production Drift Detection.
 
 ---
+
+## Reliability and Security
+
+- Request schemas validate model paths, dataset/code-generation allowlists, numeric settings, dtypes, and LoRA configuration; model loading does not execute untrusted remote code.
+- Training WebSockets authenticate with the returned job token and retain polling as a fallback; inference and service errors avoid leaking raw exception details.
 
 ## Citation
 

@@ -40,17 +40,24 @@ class ComputeEstimator:
         Returns:
             Estimated memory in GB
         """
+        if num_params < 0:
+            raise ValueError("num_params must be non-negative")
+
         if quantization == "4bit":
             bytes_per_param = 0.55
         elif quantization == "8bit":
             bytes_per_param = ComputeEstimator.BYTES_PER_PARAM["int8"]
+        elif quantization in (None, "", "none"):
+            if precision not in ComputeEstimator.BYTES_PER_PARAM:
+                raise ValueError(f"Unsupported precision: {precision!r}")
+            bytes_per_param = ComputeEstimator.BYTES_PER_PARAM[precision]
         else:
-            bytes_per_param = ComputeEstimator.BYTES_PER_PARAM.get(precision, 2)
+            raise ValueError(f"Unsupported quantization: {quantization!r}")
         
         memory_bytes = num_params * bytes_per_param
         memory_gb = memory_bytes / (1024 ** 3)
         
-        logger.debug(f"QLoRA memory estimate: {memory_gb:.2f} GB for {num_params:,} params with {quantization or precision}")
+        logger.debug(f"Memory estimate: {memory_gb:.2f} GB for {num_params:,} params with {quantization or precision}")
         return memory_gb
     
     @staticmethod
@@ -103,19 +110,31 @@ class ComputeEstimator:
         Returns:
             Dictionary with memory breakdown in GB
         """
+        if num_params < 0:
+            raise ValueError("num_params must be non-negative")
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        if seq_length < 1:
+            raise ValueError("seq_length must be at least 1")
+        if precision not in ComputeEstimator.BYTES_PER_PARAM:
+            raise ValueError(f"Unsupported precision: {precision!r}")
+        if quantization not in (None, "", "none", "4bit", "8bit"):
+            raise ValueError(f"Unsupported quantization: {quantization!r}")
+
         if quantization == "4bit":
             model_memory = ComputeEstimator.estimate_model_memory(
                 num_params, precision, "4bit"
             )
-            bytes_per_param = 0.55
         elif quantization == "8bit":
             model_memory = ComputeEstimator.estimate_model_memory(
                 num_params, precision, "8bit"
             )
-            bytes_per_param = 1
         else:
-            model_memory = num_params * 2 / (1024 ** 3)
-            bytes_per_param = 2
+            # Honour the requested precision instead of always assuming FP16.
+            bytes_per_param = ComputeEstimator.BYTES_PER_PARAM[precision]
+            model_memory = ComputeEstimator.estimate_model_memory(
+                num_params, precision, None
+            )
         
         lora_params_ratio = 0.01 if use_lora else 1.0
         trainable_params = num_params * lora_params_ratio
@@ -159,6 +178,7 @@ class ComputeEstimator:
             "total_memory_gb": round(total_memory, 2),
             "quantization": quantization or "none"
         }
+
     
     @staticmethod
     def estimate_training_time(
@@ -180,11 +200,14 @@ class ComputeEstimator:
         Returns:
             Tuple of (seconds, formatted_string)
         """
-        effective_batch_size = batch_size * gradient_accumulation_steps
-        steps_per_epoch = math.ceil(num_samples / effective_batch_size)
-        total_steps = steps_per_epoch * num_epochs
+        if batch_size < 1 or gradient_accumulation_steps < 1:
+            raise ValueError("batch_size and gradient_accumulation_steps must be at least 1")
+        if num_samples < 0 or num_epochs < 0:
+            raise ValueError("num_samples and num_epochs must be non-negative")
+        if samples_per_second <= 0:
+            raise ValueError("samples_per_second must be positive")
+
         total_samples = num_samples * num_epochs
-        
         estimated_seconds = int(total_samples / samples_per_second)
         
         hours = estimated_seconds // 3600
@@ -219,6 +242,8 @@ class ComputeEstimator:
             "H100": 8.00
         }
         
+        if training_time_hours < 0:
+            raise ValueError("training_time_hours must be non-negative")
         cost_per_hour = gpu_costs.get(gpu_type, 3.00)
         estimated_cost = training_time_hours * cost_per_hour
         
@@ -246,6 +271,14 @@ class ComputeEstimator:
         Returns:
             Recommended batch size
         """
+        if num_params <= 0:
+            raise ValueError("num_params must be positive")
+        if available_vram_gb <= 0:
+            raise ValueError("available_vram_gb must be positive")
+        if seq_length < 1:
+            raise ValueError("seq_length must be at least 1")
+
+        best = 1
         for batch_size in [1, 2, 4, 8, 16, 32, 64]:
             memory_req = ComputeEstimator.estimate_training_memory(
                 num_params=num_params,
@@ -257,9 +290,10 @@ class ComputeEstimator:
             )
             
             if memory_req["total_memory_gb"] > available_vram_gb * 0.85:
-                return max(1, batch_size // 2)
-        
-        return 64
+                break
+            best = batch_size
+
+        return best
     
     @staticmethod
     def calculate_throughput(
@@ -279,11 +313,20 @@ class ComputeEstimator:
         Returns:
             Estimated samples per second
         """
+        if num_params <= 0:
+            raise ValueError("num_params must be positive")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if seq_length <= 0:
+            raise ValueError("seq_length must be positive")
+
         reference_throughput = 2.0
         
         size_factor = (7_000_000_000 / num_params) ** 0.5
         
-        batch_factor = math.sqrt(batch_size / 4)
+        # Throughput is measured in samples per second, so it scales linearly
+        # with batch size (a sqrt factor under-reported larger batches).
+        batch_factor = batch_size / 4
         
         seq_factor = 512 / seq_length
         

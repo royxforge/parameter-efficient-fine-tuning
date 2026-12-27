@@ -22,6 +22,7 @@ interface PipelineStore extends PipelineState {
   setRecommendations: (rec: HyperparameterRecommendation | null) => void;
   setTrainingConfig: (config: TrainingConfig | null) => void;
   setTrainingJobId: (jobId: string | null) => void;
+  setTrainingAccessToken: (token: string | null) => void;
   setTrainingProgress: (progress: TrainingProgress | null) => void;
   setQuantizationResult: (result: QuantizationResult | null) => void;
   setEvalMetrics: (metrics: EvalMetrics | null) => void;
@@ -39,6 +40,7 @@ const initialState: PipelineState = {
   recommendations: null,
   trainingConfig: null,
   trainingJobId: null,
+  trainingAccessToken: null,
   trainingProgress: null,
   quantizationResult: null,
   evalMetrics: null,
@@ -85,6 +87,8 @@ export const usePipelineStore = create<PipelineStore>()(
       setTrainingConfig: (config) => set({ trainingConfig: config }),
 
       setTrainingJobId: (jobId) => set({ trainingJobId: jobId }),
+
+      setTrainingAccessToken: (token) => set({ trainingAccessToken: token }),
 
       setTrainingProgress: (progress) => {
         set({ trainingProgress: progress });

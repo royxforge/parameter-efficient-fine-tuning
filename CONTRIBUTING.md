@@ -107,6 +107,11 @@ cd frontend && npm run build
 Before submitting changes that affect the training pipeline, verify that
 experiments run end-to-end.
 
+### Regression coverage
+
+From `backend/`, run `pytest tests/test_audit_regressions.py -v` in addition to the backend suite. For the frontend type check, use `npx tsc --noEmit --tsBuildInfoFile node_modules/tsconfig.check.tsbuildinfo` from `frontend/` so the tracked build cache is not rewritten.
+
+
 ## Pull Request Process
 
 1. Create a new branch from `main`:

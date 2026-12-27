@@ -1,3 +1,4 @@
+import uuid
 from typing import List
 
 from fastapi import APIRouter, HTTPException
@@ -18,9 +19,15 @@ async def analyze_model(request: ModelAnalyzeRequest):
         logger.info(f"Analyzing model: {request.model_id}")
         model_info = await model_analyzer.analyze_model(request.model_id)
         return model_info
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Model analysis failed: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        error_id = uuid.uuid4().hex[:8]
+        logger.error(f"Model analysis failed (error_id={error_id}): {e}", exc_info=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to analyze model (error_id={error_id})",
+        )
 
 
 @router.get("/api/models/popular", response_model=List[dict])

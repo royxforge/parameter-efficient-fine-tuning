@@ -52,7 +52,34 @@ class TrainingService:
         self.experiments_dir.mkdir(parents=True, exist_ok=True)
         self.active_jobs: Dict[str, Dict[str, Any]] = {}
         self.cancel_events: Dict[str, threading.Event] = {}
+        # Strong references to background training tasks. Without them the
+        # event loop may garbage-collect a running task and shutdown cannot
+        # await or cancel in-flight training.
+        self._tasks: Dict[str, asyncio.Task] = {}
         self.dataset_processor = DatasetProcessor()
+
+    _ACTIVE_STATUSES = (
+        TrainingStatus.QUEUED,
+        TrainingStatus.INITIALIZING,
+        TrainingStatus.RUNNING,
+    )
+
+    def _active_training_count(self) -> int:
+        return sum(
+            1
+            for state in self.active_jobs.values()
+            if state.get("status") in self._ACTIVE_STATUSES
+        )
+
+    async def shutdown(self):
+        """Cancel and await any background training tasks."""
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
 
     def _set_seed(self, seed: int):
         random.seed(seed)
@@ -85,6 +112,13 @@ class TrainingService:
         config: TrainingConfig,
         job_name: Optional[str] = None
     ) -> str:
+        limit = getattr(settings, "max_concurrent_trainings", None) or 2
+        if self._active_training_count() >= limit:
+            raise ValueError(
+                f"Maximum concurrent trainings ({limit}) reached; wait for a job "
+                "to finish or cancel one before starting another."
+            )
+
         job_id = str(uuid.uuid4())
 
         job_dir = self.output_dir / job_id
@@ -92,7 +126,7 @@ class TrainingService:
 
         config_path = job_dir / "config.json"
         with open(config_path, 'w') as f:
-            json.dump(config.model_dump(), f, indent=2)
+            json.dump(config.model_dump(mode="json"), f, indent=2)
 
         job_state = {
             "job_id": job_id,
@@ -119,7 +153,18 @@ class TrainingService:
         self.cancel_events[job_id] = threading.Event()
         logger.info(f"Training job created: {job_id}")
 
-        asyncio.create_task(self._run_training(job_id))
+        task = asyncio.create_task(self._run_training(job_id))
+        self._tasks[job_id] = task
+
+        def _on_done(done_task: asyncio.Task, jid: str = job_id):
+            self._tasks.pop(jid, None)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.error(f"Background training task failed for {jid}: {exc}")
+
+        task.add_done_callback(_on_done)
 
         return job_id
 
@@ -137,13 +182,21 @@ class TrainingService:
                 job_state["completed_at"] = datetime.now().isoformat()
                 logger.info(f"Training job completed: {job_id}")
 
+        except asyncio.CancelledError:
+            logger.info(f"Training job task cancelled: {job_id}")
+            if job_state["status"] not in (TrainingStatus.COMPLETED, TrainingStatus.FAILED):
+                job_state["status"] = TrainingStatus.CANCELLED
+                job_state["completed_at"] = datetime.now().isoformat()
+            raise
         except TrainingCancelledError:
             logger.info(f"Training job cancelled: {job_id}")
         except Exception as e:
-            logger.error(f"Training job failed: {job_id} - {e}")
+            logger.error(f"Training job failed: {job_id} - {e}", exc_info=True)
             if job_state["status"] != TrainingStatus.CANCELLED:
                 job_state["status"] = TrainingStatus.FAILED
-                job_state["error_message"] = str(e)
+                # Never expose raw exception text (filesystem paths, tokens,
+                # upstream errors) through the progress API.
+                job_state["error_message"] = "Training failed. Check server logs for details."
             job_state["completed_at"] = datetime.now().isoformat()
 
     def get_training_progress(self, job_id: str) -> TrainingProgress:
@@ -222,6 +275,7 @@ class TrainingService:
         if job_id in self.active_jobs:
             del self.active_jobs[job_id]
             self.cancel_events.pop(job_id, None)
+            self._tasks.pop(job_id, None)
             logger.info(f"Job cleaned up: {job_id}")
 
     def _job_artifact_dirs(self, job_id: str) -> list[Path]:
@@ -296,6 +350,7 @@ class TrainingService:
 
         removed_state = self.active_jobs.pop(job_id, None) is not None
         self.cancel_events.pop(job_id, None)
+        self._tasks.pop(job_id, None)
 
         if not removed_state and not removed_dirs:
             raise JobNotFoundError(f"Job not found: {job_id}")
@@ -366,7 +421,9 @@ class TrainingService:
             job_state["progress_message"] = "Tokenizer loaded successfully"
 
             model_kwargs = {
-                "trust_remote_code": True,
+                # Disabled: executing repository code would be remote code
+                # execution inside the training host process.
+                "trust_remote_code": False,
                 "token": settings.hf_token,
                 "use_cache": False if config.gradient_checkpointing else True
             }
@@ -393,16 +450,23 @@ class TrainingService:
 
             model = AutoModelForCausalLM.from_pretrained(config.model_id, **model_kwargs)
 
-            if config.gradient_checkpointing:
+            kbit_prepared = False
+            if config.use_lora and gpu_available and config.qlora and (
+                config.load_in_4bit or config.load_in_8bit
+            ):
+                # prepare_model_for_kbit_training enables gradient checkpointing
+                # and registers the input-require-grads hook when asked. Doing
+                # both this and gradient_checkpointing_enable() previously
+                # double-wrapped checkpointing.
+                model = prepare_model_for_kbit_training(
+                    model,
+                    use_gradient_checkpointing=config.gradient_checkpointing
+                )
+                kbit_prepared = True
+            elif config.gradient_checkpointing:
                 model.gradient_checkpointing_enable()
 
             if config.use_lora:
-                if gpu_available and config.qlora and (config.load_in_4bit or config.load_in_8bit):
-                    model = prepare_model_for_kbit_training(
-                        model,
-                        use_gradient_checkpointing=config.gradient_checkpointing
-                    )
-
                 job_state["progress_message"] = "Configuring LoRA adapters..."
 
                 if not config.lora_config:
@@ -426,6 +490,14 @@ class TrainingService:
                 model = get_peft_model(model, peft_config)
                 model.print_trainable_parameters()
 
+            if config.gradient_checkpointing and not kbit_prepared:
+                # PEFT/Trainer requires inputs to require gradients when
+                # checkpointing is active, otherwise the checkpointed graph has
+                # no grad-requiring inputs and gradients are silently dropped.
+                enable_input_grads = getattr(model, "enable_input_require_grads", None)
+                if callable(enable_input_grads):
+                    enable_input_grads()
+
             job_state["progress_message"] = "Loading and tokenizing dataset..."
 
             try:
@@ -445,8 +517,8 @@ class TrainingService:
                     eval_dataset = None
 
             except Exception as e:
-                logger.error(f"Dataset processing failed: {e}")
-                raise ValueError(f"Failed to process dataset: {str(e)}")
+                logger.error(f"Dataset processing failed: {e}", exc_info=True)
+                raise RuntimeError("Failed to process dataset") from e
 
             class ExperimentCallback(TrainerCallback):
                 def __init__(self, job_state, experiment_dir, cancel_event):
@@ -534,9 +606,18 @@ class TrainingService:
                     with open(self.experiment_dir / "metadata.json", "w") as f:
                         json.dump(metadata, f, indent=2)
 
-            optim_type = "paged_adamw_8bit" if (gpu_available and config.use_paged_optimizers) else "adamw_torch"
+            # Honour config.optimizer. Paged/8-bit optimizers require a GPU and
+            # bitsandbytes; fall back to a torch optimizer otherwise. When the
+            # user disables paged optimizers, a paged optimizer choice also
+            # falls back.
+            requested_optim = config.optimizer
+            needs_gpu = requested_optim.startswith("paged_") or requested_optim.endswith("_8bit")
+            if needs_gpu and (not gpu_available or not config.use_paged_optimizers):
+                optim_type = "adamw_torch"
+            else:
+                optim_type = requested_optim
 
-            training_args = TrainingArguments(
+            training_arg_kwargs: Dict[str, Any] = dict(
                 output_dir=str(output_dir),
                 num_train_epochs=config.num_epochs,
                 per_device_train_batch_size=config.batch_size,
@@ -550,40 +631,57 @@ class TrainingService:
                 warmup_steps=config.warmup_steps,
                 fp16=(config.fp16 and not config.bf16) if gpu_available else False,
                 bf16=config.bf16 if gpu_available else False,
-                logging_steps=1,
+                logging_steps=config.logging_steps,
                 save_steps=config.save_steps,
-                eval_steps=config.eval_steps if eval_dataset else None,
                 save_total_limit=config.save_total_limit,
                 eval_strategy="steps" if eval_dataset else "no",
+                group_by_length=config.group_by_length,
                 seed=config.seed,
-
                 report_to=config.report_to,
                 ddp_find_unused_parameters=False,
                 remove_unused_columns=False,
                 torch_compile=False,
             )
+            if eval_dataset:
+                # Passing eval_steps=None is rejected by transformers.
+                training_arg_kwargs["eval_steps"] = config.eval_steps
+
+            training_args = TrainingArguments(**training_arg_kwargs)
 
             trainer = Trainer(
                 model=model,
                 args=training_args,
                 train_dataset=train_dataset,
                 eval_dataset=eval_dataset,
-                callbacks=[ExperimentCallback(job_state, experiment_dir, cancel_event)]
+                callbacks=[ExperimentCallback(job_state, experiment_dir, cancel_event)],
+                processing_class=tokenizer,
             )
-            trainer.tokenizer = tokenizer
 
             job_state["progress_message"] = "Starting training loop..."
             logger.info(f"Starting training for job: {job_id}")
 
+            training_started = datetime.now()
             train_result = trainer.train()
+            training_elapsed = max(
+                0.0, (datetime.now() - training_started).total_seconds()
+            )
 
             job_state["progress_message"] = "Saving fine-tuned model..."
-            trainer.save_model(str(output_dir / "final_model"))
-            tokenizer.save_pretrained(str(output_dir / "final_model"))
+            final_model_dir = output_dir / "final_model"
+            trainer.save_model(str(final_model_dir))
+            tokenizer.save_pretrained(str(final_model_dir))
 
+            trainer_metrics = dict(train_result.metrics or {})
+            trainer_metrics.setdefault("train_runtime", round(training_elapsed, 2))
+            trainer_metrics["training_time_seconds"] = round(training_elapsed, 2)
+            trainer_metrics["total_steps"] = job_state.get("total_steps") or trainer_metrics.get("step")
+            if torch.cuda.is_available():
+                trainer_metrics["peak_memory_mb"] = round(
+                    torch.cuda.max_memory_allocated() / (1024 * 1024), 1
+                )
             metrics_file = output_dir / "training_metrics.json"
             with open(metrics_file, 'w') as f:
-                json.dump(train_result.metrics, f, indent=2)
+                json.dump(trainer_metrics, f, indent=2)
 
             job_state["status"] = TrainingStatus.COMPLETED
             job_state["progress_message"] = "Training completed successfully"
@@ -596,6 +694,6 @@ class TrainingService:
         except Exception as e:
             logger.error(f"Training failed for job {job_id}: {e}", exc_info=True)
             job_state["status"] = TrainingStatus.FAILED
-            job_state["error_message"] = str(e)
+            job_state["error_message"] = "Training failed. Check server logs for details."
             job_state["completed_at"] = datetime.now().isoformat()
             raise

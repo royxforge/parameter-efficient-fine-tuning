@@ -18,15 +18,19 @@ import {
   Brain,
 } from 'lucide-react';
 import { usePipelineStore } from '@/store/pipelineStore';
+import { apiClient, apiUrl, getErrorMessage } from '@/lib/api';
+import { wsManager } from '@/lib/websocket';
 import type { TrainingProgress } from '@/types';
 
 export default function Training() {
   const {
     trainingConfig,
     setTrainingJobId,
+    setTrainingAccessToken,
     setTrainingProgress,
     setCurrentStep,
     trainingJobId,
+    trainingAccessToken,
     trainingProgress,
   } = usePipelineStore();
 
@@ -47,20 +51,14 @@ export default function Training() {
   const fetchFinetuningCode = async (): Promise<string | null> => {
     if (!trainingConfig) return null;
     try {
-      const response = await fetch('http://localhost:8000/api/generate-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code_type: 'finetuning',
-          model_info: { model_id: trainingConfig.model_id },
-          config: trainingConfig,
-        }),
+      const data = await apiClient.generateCode({
+        code_type: 'finetuning',
+        model_info: { model_id: trainingConfig.model_id },
+        config: trainingConfig as unknown as Record<string, unknown>,
       });
-      if (!response.ok) throw new Error(`Failed to generate code: ${response.status}`);
-      const data = await response.json();
       return data.code;
-    } catch (err: any) {
-      setError(err.message || 'Failed to generate fine-tuning code');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Failed to generate fine-tuning code'));
       return null;
     }
   };
@@ -108,22 +106,36 @@ export default function Training() {
   useEffect(() => {
     if (!trainingJobId) return;
 
+    let cancelled = false;
     const pollProgress = async () => {
       try {
-        const response = await fetch(`http://localhost:8000/api/training-progress/${trainingJobId}`);
-        if (!response.ok) return;
-
-        const progress: TrainingProgress = await response.json();
-        setTrainingProgress(progress);
+        const progress: TrainingProgress = await apiClient.getTrainingProgress(trainingJobId);
+        if (!cancelled) setTrainingProgress(progress);
       } catch {
-        // Ignore polling errors
+        // Ignore polling errors; the WebSocket stream may still be connected.
       }
     };
 
     pollProgress();
-    const interval = setInterval(pollProgress, 2000);
-    return () => clearInterval(interval);
-  }, [trainingJobId, setTrainingProgress]);
+    const interval = setInterval(pollProgress, 5000);
+
+    // Real-time updates use the per-job access token returned when the job was
+    // started. Polling above stays as a fallback for older jobs / reconnects.
+    if (trainingAccessToken) {
+      wsManager.connect(trainingJobId, {
+        token: trainingAccessToken,
+        onProgress: (progress) => {
+          if (!cancelled) setTrainingProgress(progress);
+        },
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      wsManager.disconnect();
+    };
+  }, [trainingJobId, trainingAccessToken, setTrainingProgress]);
 
   const handleStartTraining = async () => {
     if (!trainingConfig) return;
@@ -132,23 +144,11 @@ export default function Training() {
     setError(null);
 
     try {
-      const response = await fetch('http://localhost:8000/api/start-training', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          config: trainingConfig,
-          job_name: `Training-${Date.now()}`,
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to start training: ${response.status}`);
-      }
-
-      const data = await response.json();
+      const data = await apiClient.startTraining(trainingConfig, `Training-${Date.now()}`);
       setTrainingJobId(data.job_id);
-    } catch (startError: any) {
-      setError(startError.message || 'Failed to start training job');
+      setTrainingAccessToken(data.access_token ?? null);
+    } catch (startError: unknown) {
+      setError(getErrorMessage(startError, 'Failed to start training job'));
     } finally {
       setIsStarting(false);
     }
@@ -416,14 +416,14 @@ export default function Training() {
               </h4>
               <div className="mt-4 grid gap-2 sm:grid-cols-2">
                 <a
-                  href={`http://localhost:8000/api/download-model/${trainingJobId}`}
+                  href={apiUrl(`/api/download-model/${trainingJobId}`)}
                   className="btn-primary justify-center"
                 >
                   <Download className="h-4 w-4" />
                   Download model package
                 </a>
                 <a
-                  href={`http://localhost:8000/api/download-file/${trainingJobId}/training_metrics.json`}
+                  href={apiUrl(`/api/download-file/${trainingJobId}/training_metrics.json`)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="btn-secondary justify-start"
@@ -432,7 +432,7 @@ export default function Training() {
                   Metrics JSON
                 </a>
                 <a
-                  href={`http://localhost:8000/storage/experiments/${trainingJobId}/loss.png`}
+                  href={apiUrl(`/api/experiment/${trainingJobId}/artifact/loss.png`)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="btn-secondary justify-start"
@@ -441,7 +441,7 @@ export default function Training() {
                   Loss chart
                 </a>
                 <a
-                  href={`http://localhost:8000/storage/experiments/${trainingJobId}/metadata.json`}
+                  href={apiUrl(`/api/experiment/${trainingJobId}/metadata`)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="btn-secondary justify-start"

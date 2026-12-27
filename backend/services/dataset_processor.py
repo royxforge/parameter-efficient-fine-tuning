@@ -17,6 +17,8 @@ class DatasetProcessor:
         self.datasets_dir = Path(settings.datasets_dir)
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
 
+    SUPPORTED_FORMATS = ("json", "jsonl", "csv")
+
     async def validate_dataset(
         self,
         dataset_path: str,
@@ -24,6 +26,9 @@ class DatasetProcessor:
         dataset_id: Optional[str] = None
     ) -> DatasetInfo:
         logger.info(f"Validating dataset: {dataset_path}")
+
+        if format not in self.SUPPORTED_FORMATS:
+            raise ValueError(f"Unsupported format: {format}")
 
         try:
             sample, num_samples = self._load_sample(dataset_path, format)
@@ -57,9 +62,11 @@ class DatasetProcessor:
             logger.info(f"Dataset validated: {num_samples} samples, avg {stats['avg_tokens']:.0f} tokens")
             return dataset_info
 
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Dataset validation failed: {e}")
-            raise Exception(f"Dataset validation error: {str(e)}")
+            raise ValueError("Dataset validation failed") from e
 
     def _iter_records(self, dataset_path: str, format: str) -> Iterator[Dict[str, Any]]:
         if format == "jsonl":
@@ -243,7 +250,9 @@ class DatasetProcessor:
         filename: str,
         format: str = "json"
     ) -> str:
-        output_path = self.datasets_dir / filename
+        from utils.security import safe_child_path
+
+        output_path = safe_child_path(self.datasets_dir, filename)
 
         if format == "json":
             with open(output_path, 'w', encoding='utf-8') as f:
@@ -252,6 +261,19 @@ class DatasetProcessor:
             with open(output_path, 'w', encoding='utf-8') as f:
                 for item in data:
                     f.write(json.dumps(item, ensure_ascii=False) + '\n')
+        elif format == "csv":
+            if not data:
+                raise ValueError("Cannot save an empty dataset as CSV: no columns")
+            fieldnames: List[str] = []
+            for item in data:
+                for key in item.keys():
+                    if key not in fieldnames:
+                        fieldnames.append(key)
+            with open(output_path, 'w', encoding='utf-8', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for item in data:
+                    writer.writerow(item)
         else:
             raise ValueError(f"Unsupported save format: {format}")
 
@@ -267,19 +289,35 @@ class DatasetProcessor:
         seed: int = 42
     ):
         import hashlib
-        from datasets import load_dataset, load_from_disk
+        from datasets import DatasetDict, load_dataset, load_from_disk
         from transformers import AutoTokenizer
 
-        full_path = Path(dataset_path)
-        if not full_path.exists():
-            full_path = self.datasets_dir / dataset_path
-            if not full_path.exists():
-                raise FileNotFoundError(f"Dataset not found at {dataset_path} or {full_path}")
+        datasets_root = self.datasets_dir.resolve()
+        candidate = Path(dataset_path)
+        try:
+            full_path = candidate.resolve() if candidate.is_absolute() else (datasets_root / candidate).resolve()
+        except OSError as exc:
+            raise ValueError("Invalid dataset path") from exc
+        # Training must only read files the upload API placed under the
+        # datasets directory; absolute paths would let a config reference any
+        # local file readable by the server.
+        if not full_path.is_relative_to(datasets_root) or full_path == datasets_root:
+            raise ValueError("Dataset path must be inside the datasets directory")
+        if not full_path.exists() or not full_path.is_file():
+            raise FileNotFoundError(f"Dataset not found: {dataset_path}")
 
         dataset_path_str = str(full_path)
 
-        cache_key = hashlib.md5(
-            f"{dataset_path_str}_{tokenizer_name}_{max_seq_length}_{validation_split}_{seed}".encode()
+        stat = full_path.stat()
+        digest = hashlib.blake2b(digest_size=16)
+        with open(full_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        cache_key = hashlib.sha256(
+            (
+                f"{dataset_path_str}|{stat.st_mtime_ns}|{stat.st_size}|{digest.hexdigest()}|"
+                f"{tokenizer_name}|{max_seq_length}|{validation_split}|{seed}"
+            ).encode()
         ).hexdigest()
 
         cache_dir = self.datasets_dir / "tokenized" / cache_key
@@ -330,11 +368,11 @@ class DatasetProcessor:
             )
             dataset = split_dataset
 
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, token=settings.hf_token)
+        tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_name, token=settings.hf_token, trust_remote_code=False
+        )
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-
-        pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
         def tokenize_function(examples):
             tokenized = tokenizer(
@@ -343,23 +381,35 @@ class DatasetProcessor:
                 max_length=max_seq_length,
                 padding="max_length"
             )
+            # Derive labels from the attention mask, not by comparing token ids
+            # to the pad id. When pad_token == eos_token (very common for
+            # GPT-2/Llama) the old check masked every EOS token, so the model
+            # was never trained to stop generating.
             tokenized["labels"] = [
-                [token_id if token_id != pad_token_id else -100 for token_id in input_ids]
-                for input_ids in tokenized["input_ids"]
+                [token_id if mask else -100 for token_id, mask in zip(input_ids, attention_mask)]
+                for input_ids, attention_mask in zip(
+                    tokenized["input_ids"], tokenized["attention_mask"]
+                )
             ]
             return tokenized
 
-        if isinstance(dataset, dict):
-            columns_to_remove = dataset["train"].column_names
+        if isinstance(dataset, DatasetDict):
+            tokenized_dataset = DatasetDict({
+                split: split_ds.map(
+                    tokenize_function,
+                    batched=True,
+                    remove_columns=split_ds.column_names,
+                    desc="Tokenizing dataset"
+                )
+                for split, split_ds in dataset.items()
+            })
         else:
-            columns_to_remove = dataset.column_names
-
-        tokenized_dataset = dataset.map(
-            tokenize_function,
-            batched=True,
-            remove_columns=columns_to_remove,
-            desc="Tokenizing dataset"
-        )
+            tokenized_dataset = dataset.map(
+                tokenize_function,
+                batched=True,
+                remove_columns=dataset.column_names,
+                desc="Tokenizing dataset"
+            )
 
         try:
             tokenized_dataset.save_to_disk(str(cache_dir))

@@ -64,10 +64,12 @@ class HuggingFaceClient:
         """
         try:
             logger.info(f"Loading config for: {model_id}")
+            # Never execute repository code: a malicious or compromised Hub
+            # repo would otherwise run arbitrary Python inside the API process.
             config = AutoConfig.from_pretrained(
                 model_id,
                 token=self.token,
-                trust_remote_code=True
+                trust_remote_code=False
             )
             return config
         except Exception as e:
@@ -88,7 +90,7 @@ class HuggingFaceClient:
             tokenizer = AutoTokenizer.from_pretrained(
                 model_id,
                 token=self.token,
-                trust_remote_code=True
+                trust_remote_code=False
             )
             
             return {
@@ -113,7 +115,7 @@ class HuggingFaceClient:
             return {
                 "tokenizer_type": "unknown",
                 "vocab_size": 0,
-                "error": str(e)
+                "error": "Tokenizer information unavailable"
             }
     
     async def search_models(

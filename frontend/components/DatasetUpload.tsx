@@ -15,6 +15,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { usePipelineStore } from '@/store/pipelineStore';
+import { apiClient, getErrorMessage } from '@/lib/api';
 
 export default function DatasetUpload() {
   const [file, setFile] = useState<File | null>(null);
@@ -47,23 +48,11 @@ export default function DatasetUpload() {
     setError(null);
 
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('format', file.name.endsWith('.csv') ? 'csv' : 'json');
-
-      const response = await fetch('http://localhost:8000/api/upload-dataset', {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!response.ok) {
-        throw new Error('Upload failed');
-      }
-
-      const data = await response.json();
+      // apiClient derives the format from the extension (json / jsonl / csv).
+      const data = await apiClient.uploadDataset(file);
       setDatasetInfo(data);
-    } catch (uploadError: any) {
-      setError(uploadError.message || 'Failed to upload dataset');
+    } catch (uploadError: unknown) {
+      setError(getErrorMessage(uploadError, 'Failed to upload dataset'));
     } finally {
       setIsUploading(false);
     }

@@ -2,7 +2,8 @@ import os
 os.environ["TORCH_COMPILE_DISABLE"] = "1"
 os.environ["TORCHDYNAMO_DISABLE"] = "1"
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
@@ -23,6 +24,12 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    from routers.deps import training_service
+
+    try:
+        await training_service.shutdown()
+    except Exception as exc:  # pragma: no cover - defensive shutdown path
+        logger.warning(f"Error while shutting down training tasks: {exc}")
     logger.info("Shutting down API")
 
 app = FastAPI(
@@ -83,12 +90,44 @@ async def http_exception_handler(request, exc):
     )
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Return 400 for rejected field values and 422 for malformed requests.
+
+    FastAPI reports every validation failure as 422, but callers rely on 400
+    for invalid field values (for example traversal attempts in dataset ids)
+    while missing/invalid JSON bodies remain 422.
+    """
+    errors = exc.errors()
+    all_value_errors = bool(errors) and all(
+        error.get("type") in {"value_error", "string_pattern_mismatch"}
+        for error in errors
+    )
+    status_code = 400 if all_value_errors else 422
+    messages = []
+    for error in errors[:5]:
+        msg = error.get("msg", "Invalid request")
+        loc = ".".join(str(part) for part in error.get("loc", []) if part not in ("body", "query", "path"))
+        messages.append(f"{loc}: {msg}" if loc else msg)
+    error_response = ErrorResponse(
+        error="; ".join(messages) or "Invalid request",
+        detail=None,
+        status_code=status_code,
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content=error_response.model_dump(),
+    )
+
+
 @app.exception_handler(Exception)
 async def general_exception_handler(request, exc):
-    logger.error(f"Unhandled exception: {exc}")
+    # Log the full exception server-side, but never echo internal details
+    # (paths, tokens, upstream errors) back to the client.
+    logger.error(f"Unhandled exception: {exc}", exc_info=True)
     error_response = ErrorResponse(
         error="Internal server error",
-        detail=str(exc),
+        detail=None,
         status_code=500
     )
     return JSONResponse(

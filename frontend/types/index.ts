@@ -61,7 +61,6 @@ export interface TrainingConfig {
   batch_size: number;
   gradient_accumulation_steps: number;
   num_epochs: number;
-  max_steps: number | null;
   warmup_steps: number;
   optimizer: string;
   scheduler: string;
@@ -125,8 +124,8 @@ export interface TrainingProgress {
   learning_rate: number;
   samples_per_second: number;
   eta_seconds: number;
-  gpu_memory_usage: number;
-  gpu_utilization: number;
+  gpu_memory_usage: number | null;
+  gpu_utilization: number | null;
   latest_metrics: TrainingMetrics | null;
   checkpoints: string[];
   started_at: string | null;
@@ -178,6 +177,7 @@ export interface JobResponse {
   status: string;
   message: string;
   estimated_duration_minutes: number | null;
+  access_token?: string | null;
 }
 
 export interface QuantizationResult {
@@ -189,6 +189,7 @@ export interface QuantizationResult {
   output_path: string;
   estimated_speedup: number;
   estimated_memory_reduction: number;
+  simulated?: boolean;
 }
 
 export interface GeneratedCode {
@@ -224,6 +225,7 @@ export interface PipelineState {
   recommendations: HyperparameterRecommendation | null;
   trainingConfig: TrainingConfig | null;
   trainingJobId: string | null;
+  trainingAccessToken: string | null;
   trainingProgress: TrainingProgress | null;
   quantizationResult: QuantizationResult | null;
   evalMetrics: EvalMetrics | null;

@@ -5,7 +5,7 @@ import zipfile
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, StreamingResponse
 
 from models.schemas import (
@@ -16,7 +16,7 @@ from models.schemas import (
 from routers.deps import training_service, model_analyzer, hyperparameter_optimizer, dataset_processor
 from services.training_service import JobActiveError, JobNotFoundError
 from utils.logger import get_logger
-from utils.security import safe_child_path
+from utils.security import new_error_id, safe_child_path, sanitize_download_name
 from config import settings
 
 logger = get_logger(__name__)
@@ -46,18 +46,41 @@ class ConnectionManager:
         logger.info(f"WebSocket connected for job: {job_id}")
 
     def disconnect(self, job_id: str, websocket: WebSocket):
-        if job_id in self.active_connections:
-            self.active_connections[job_id].remove(websocket)
-            if not self.active_connections[job_id]:
-                del self.active_connections[job_id]
+        connections = self.active_connections.get(job_id)
+        if connections is not None:
+            # The socket may never have been registered (failed accept) or may
+            # already have been removed; discard() keeps double-disconnects and
+            # concurrent shutdown races from raising ValueError.
+            try:
+                connections.remove(websocket)
+            except ValueError:
+                pass
+            if not connections:
+                self.active_connections.pop(job_id, None)
         logger.info(f"WebSocket disconnected for job: {job_id}")
 
 
 manager = ConnectionManager()
 
 
+def _iter_safe_files(root: Path):
+    """Yield files beneath *root*, skipping symlinks and escaping paths."""
+    root_resolved = root.resolve()
+    for file_path in root.rglob('*'):
+        if file_path.is_symlink():
+            continue
+        try:
+            resolved = file_path.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+            continue
+        if resolved.is_file():
+            yield resolved, resolved.relative_to(root_resolved)
+
+
 @router.post("/api/start-training", response_model=JobResponse)
-async def start_training(request: StartTrainingRequest, background_tasks: BackgroundTasks):
+async def start_training(request: StartTrainingRequest):
     try:
         logger.info("=" * 60)
         logger.info(f"STARTING TRAINING JOB")
@@ -87,9 +110,17 @@ async def start_training(request: StartTrainingRequest, background_tasks: Backgr
             access_token=training_service.get_job_access_token(job_id),
         )
 
-    except Exception as e:
-        logger.error(f"Failed to start training: {e}", exc_info=True)
+    except HTTPException:
+        raise
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        error_id = _error_id()
+        logger.error(f"Failed to start training (error_id={error_id}): {e}", exc_info=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to start training (error_id={error_id})",
+        )
 
 
 @router.get("/api/training-progress/{job_id}", response_model=TrainingProgress)
@@ -100,8 +131,12 @@ async def get_training_progress(job_id: str):
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.error(f"Failed to get progress: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        error_id = _error_id()
+        logger.error(f"Failed to get progress (error_id={error_id}): {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to get training progress (error_id={error_id})",
+        )
 
 
 @router.post("/api/cancel-training/{job_id}")
@@ -112,7 +147,12 @@ async def cancel_training(job_id: str):
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        error_id = _error_id()
+        logger.error(f"Failed to cancel training (error_id={error_id}): {e}", exc_info=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to cancel training (error_id={error_id})",
+        )
 
 
 @router.get("/api/training-jobs")
@@ -121,7 +161,12 @@ async def list_training_jobs():
         jobs = training_service.get_all_jobs()
         return {"jobs": jobs}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        error_id = _error_id()
+        logger.error(f"Failed to list training jobs (error_id={error_id}): {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to list training jobs (error_id={error_id})",
+        )
 
 
 @router.delete("/api/training-jobs/{job_id}")
@@ -149,8 +194,14 @@ async def delete_training_job(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.error(f"Failed to delete job {job_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        error_id = _error_id()
+        logger.error(
+            f"Failed to delete job {job_id} (error_id={error_id}): {e}", exc_info=True
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete job (error_id={error_id})",
+        )
 
 
 @router.post("/api/recommend-hyperparameters", response_model=HyperparameterRecommendation)
@@ -197,9 +248,18 @@ async def recommend_hyperparameters(request: HyperparameterRequest):
 
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Hyperparameter recommendation failed: {e}")
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        error_id = _error_id()
+        logger.error(
+            f"Hyperparameter recommendation failed (error_id={error_id}): {e}",
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Hyperparameter recommendation failed (error_id={error_id})",
+        )
 
 
 @router.get("/api/download-model/{job_id}")
@@ -217,31 +277,40 @@ async def download_model(job_id: str):
 
         zip_buffer = io.BytesIO()
 
+        total_bytes = 0
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-            for file_path in output_dir.rglob('*'):
-                if file_path.is_file():
-                    arcname = file_path.relative_to(output_dir)
-                    zip_file.write(file_path, arcname)
-                    logger.info(f"Added to ZIP: {arcname}")
+            for file_path, arcname in _iter_safe_files(output_dir):
+                total_bytes += file_path.stat().st_size
+                if total_bytes > MAX_PACKAGE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Model package exceeds the 2GB download limit",
+                    )
+                zip_file.write(file_path, arcname)
+                logger.info(f"Added to ZIP: {arcname}")
 
             job_dir = safe_child_path(Path(settings.outputs_dir), job_id)
-            config_file = job_dir / "config.json"
-            metrics_file = job_dir / "training_metrics.json"
-
-            if config_file.exists():
-                zip_file.write(config_file, "config.json")
-            if metrics_file.exists():
-                zip_file.write(metrics_file, "training_metrics.json")
+            for extra_name in ("config.json", "training_metrics.json"):
+                extra_path = safe_child_path(job_dir, extra_name)
+                if extra_path.is_file():
+                    total_bytes += extra_path.stat().st_size
+                    if total_bytes > MAX_PACKAGE_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Model package exceeds the 2GB download limit",
+                        )
+                    zip_file.write(extra_path, extra_name)
 
         zip_buffer.seek(0)
 
         logger.info(f"Model package created for job: {job_id}")
 
+        safe_name = sanitize_download_name(job_id[:8], "model")
         return StreamingResponse(
             zip_buffer,
             media_type="application/zip",
             headers={
-                "Content-Disposition": f"attachment; filename=model-{job_id[:8]}.zip"
+                "Content-Disposition": f"attachment; filename=model-{safe_name}.zip"
             }
         )
 
@@ -269,24 +338,23 @@ async def download_package(job_id: str):
 
         total_bytes = 0
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-            for file_path in job_dir.rglob('*'):
-                if file_path.is_file():
-                    total_bytes += file_path.stat().st_size
-                    if total_bytes > MAX_PACKAGE_BYTES:
-                        raise HTTPException(
-                            status_code=413,
-                            detail="Model package exceeds the 2GB download limit"
-                        )
-                    arcname = file_path.relative_to(job_dir)
-                    zip_file.write(file_path, arcname)
+            for file_path, arcname in _iter_safe_files(job_dir):
+                total_bytes += file_path.stat().st_size
+                if total_bytes > MAX_PACKAGE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Model package exceeds the 2GB download limit",
+                    )
+                zip_file.write(file_path, arcname)
 
         zip_buffer.seek(0)
 
+        safe_name = sanitize_download_name(job_id, "job")
         return StreamingResponse(
             zip_buffer,
             media_type="application/zip",
             headers={
-                "Content-Disposition": f"attachment; filename=model_{job_id}.zip"
+                "Content-Disposition": f"attachment; filename=model_{safe_name}.zip"
             }
         )
 
@@ -309,10 +377,12 @@ async def download_file(job_id: str, filename: str):
 
         if not file_path.exists():
             raise HTTPException(status_code=404, detail="File not found")
+        if not file_path.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
 
         return FileResponse(
             path=str(file_path),
-            filename=filename,
+            filename=sanitize_download_name(filename, "download"),
             media_type="application/octet-stream"
         )
 

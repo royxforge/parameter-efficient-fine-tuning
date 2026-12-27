@@ -12,6 +12,8 @@ import {
   Wand2,
 } from 'lucide-react';
 import { usePipelineStore } from '@/store/pipelineStore';
+import { apiClient, getErrorMessage } from '@/lib/api';
+import type { TrainingConfig } from '@/types';
 
 export default function HyperparameterTuning() {
   const {
@@ -61,22 +63,12 @@ export default function HyperparameterTuning() {
     setError(null);
 
     try {
-      const response = await fetch('http://localhost:8000/api/recommend-hyperparameters', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model_id: modelInfo.model_id,
-          dataset_id: datasetInfo.dataset_id,
-          compute_tier: 'basic',
-          task_type: 'text-generation',
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to get recommendations: ${response.status}`);
-      }
-
-      const data = await response.json();
+      const data = await apiClient.recommendHyperparameters(
+        modelInfo.model_id,
+        datasetInfo.dataset_id,
+        'basic',
+        'text-generation'
+      );
       setRecommendations(data);
 
       setConfig({
@@ -96,8 +88,8 @@ export default function HyperparameterTuning() {
         use_double_quant: data.config.bnb_4bit_use_double_quant ?? true,
         use_paged_optimizers: data.config.use_paged_optimizers ?? true,
       });
-    } catch (recommendationError: any) {
-      setError(recommendationError.message || 'Failed to load recommendations');
+    } catch (recommendationError: unknown) {
+      setError(getErrorMessage(recommendationError, 'Failed to load recommendations'));
     } finally {
       setIsLoading(false);
     }
@@ -106,7 +98,7 @@ export default function HyperparameterTuning() {
   const handleSaveConfig = () => {
     if (!modelInfo || !datasetInfo) return;
 
-    const trainingConfig: Record<string, unknown> = {
+    const trainingConfig: TrainingConfig = {
       model_id: modelInfo.model_id,
       dataset_id: datasetInfo.dataset_id,
       task_type: 'text-generation',
@@ -114,13 +106,11 @@ export default function HyperparameterTuning() {
       batch_size: config.batch_size,
       gradient_accumulation_steps: config.gradient_accumulation_steps,
       num_epochs: config.num_epochs,
-      max_seq_length: config.max_seq_length,
       warmup_steps: config.warmup_steps,
-      save_steps: config.save_steps,
-      eval_steps: config.eval_steps,
-      logging_steps: config.logging_steps,
-      seed: config.seed,
-      validation_split: config.validation_split,
+      optimizer: config.use_paged_optimizers ? 'paged_adamw_8bit' : 'adamw_torch',
+      scheduler: 'cosine',
+      weight_decay: 0.01,
+      max_grad_norm: 1.0,
       use_lora: true,
       lora_config: {
         r: 8,
@@ -130,19 +120,27 @@ export default function HyperparameterTuning() {
         bias: 'none',
         task_type: 'CAUSAL_LM',
       },
-      qlora: config.qlora,
+      quantization: config.qlora ? '4bit' : null,
       load_in_4bit: config.qlora,
       load_in_8bit: false,
-      quantization: config.qlora ? '4bit' : null,
-      bnb_4bit_quant_type: 'nf4',
-      bnb_4bit_use_double_quant: config.use_double_quant,
-      bnb_4bit_compute_dtype: 'float16',
+      fp16: true,
+      bf16: false,
       gradient_checkpointing: config.use_gradient_checkpointing,
+      logging_steps: config.logging_steps,
+      save_steps: config.save_steps,
+      eval_steps: config.eval_steps,
+      save_total_limit: 3,
+      max_seq_length: config.max_seq_length,
+      validation_split: config.validation_split,
+      seed: config.seed,
+      group_by_length: true,
+      report_to: [],
+      qlora: config.qlora,
       use_paged_optimizers: config.use_paged_optimizers,
-      optimizer: config.use_paged_optimizers ? 'paged_adamw_8bit' : 'adamw_torch',
+      bnb_4bit_use_double_quant: config.use_double_quant,
     };
 
-    setTrainingConfig(trainingConfig as any);
+    setTrainingConfig(trainingConfig);
     setCurrentStep('training');
   };
 

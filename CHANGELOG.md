@@ -8,6 +8,16 @@ The format follows the principles of [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+### Security
+- API schemas now constrain paths, dataset formats, code-generation types, quantization parameters, and LoRA settings; model loading avoids untrusted remote code. Error responses remain sanitized and training WebSockets authenticate with the issued job token.
+
+### Fixed
+- Custom request-validation failures return the documented client-error status, quantization results expose whether a run was simulated, and the frontend keeps polling as a fallback when WebSocket progress is unavailable.
+
+### Added
+
+- Restored the shared frontend API, utility, theme, animation, and WebSocket modules required by the existing imports, plus regression tests for backend validation/security behavior.
+
 ## [0.10.0] - 2026-10-13
 
 ### Added

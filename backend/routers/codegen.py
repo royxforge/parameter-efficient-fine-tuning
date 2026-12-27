@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import APIRouter, HTTPException
 
 from models.schemas import CodeGenerationRequest, GeneratedCode
@@ -48,5 +50,9 @@ async def generate_code(request: CodeGenerationRequest):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Code generation failed: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        error_id = uuid.uuid4().hex[:8]
+        logger.error(f"Code generation failed (error_id={error_id}): {e}", exc_info=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Code generation failed (error_id={error_id})",
+        )
